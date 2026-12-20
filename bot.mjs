@@ -319,7 +319,7 @@ function runProcess(bin, args, timeoutMs = 180_000) {
   });
 }
 
-async function probeDuration(filePath) {
+async function probeMedia(filePath) {
   try {
     const child = spawn(FFMPEG, ['-i', filePath], { windowsHide: true });
     let stderr = '';
@@ -329,9 +329,13 @@ async function probeDuration(filePath) {
       child.on('error', resolve);
     });
     const m = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
-    return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0;
+    const a = stderr.match(/Audio:\s*([a-z0-9_]+)/i);
+    return {
+      duration: m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0,
+      acodec: a ? a[1].toLowerCase() : '',
+    };
   } catch {
-    return 0;
+    return { duration: 0, acodec: '' };
   }
 }
 
@@ -372,16 +376,29 @@ async function processAudioEffect(inPath, outPath, mode) {
   await runProcess(FFMPEG, args, 180_000);
 }
 
-async function processVideoCircle(inPath, outPath) {
-  await runProcess(FFMPEG, [
+async function processVideoCircle(inPath, outPath, hasAudio) {
+  const args = [
     '-y', '-i', inPath,
     '-t', '59.5',
-    '-vf', "crop='min(iw,ih)':'min(iw,ih)',scale=384:384:flags=lanczos",
-    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '25', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
-    '-movflags', '+faststart',
-    outPath,
-  ], 180_000);
+    '-map', '0:v:0',
+  ];
+  if (hasAudio) {
+    args.push('-map', '0:a:0');
+  }
+  args.push(
+    '-vf', "crop='min(iw,ih)':'min(iw,ih)',scale=384:384:flags=lanczos,fps=30",
+    '-c:v', 'libx264', '-profile:v', 'main', '-level', '3.1', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p'
+  );
+  if (hasAudio) {
+    args.push(
+      '-af', 'aresample=44100:async=1:first_pts=0',
+      '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '128k', '-ar', '44100', '-ac', '2'
+    );
+  } else {
+    args.push('-an');
+  }
+  args.push('-movflags', '+faststart', outPath);
+  await runProcess(FFMPEG, args, 180_000);
 }
 
 // =========================================================================
@@ -431,10 +448,18 @@ async function handleJob(chatId, userId, messageId, item, mode) {
     await sendAction(chatId, isCircle ? 'record_video_note' : 'upload_voice');
 
     await downloadTelegramFile(item.fileId, inPath);
+    const inInfo = await probeMedia(inPath);
+    const hasAudio = Boolean(inInfo.acodec);
 
-    await enqueueHeavy(() => (isCircle ? processVideoCircle(inPath, outPath) : processAudioEffect(inPath, outPath, mode)));
+    if (!isCircle && !hasAudio) {
+      throw new Error('В этом видео нет звуковой дорожки — невозможно извлечь или обработать аудио.');
+    }
 
-    const dur = await probeDuration(outPath);
+    await enqueueHeavy(() => (isCircle ? processVideoCircle(inPath, outPath, hasAudio) : processAudioEffect(inPath, outPath, mode)));
+
+    const outInfo = await probeMedia(outPath);
+    const dur = outInfo.duration;
+    console.log(`[Job OK] mode=${mode} in_audio=${inInfo.acodec || 'none'} out_audio=${outInfo.acodec || 'none'} dur=${dur.toFixed(1)}s`);
 
     if (isCircle) {
       await sendVideoNoteFile(chatId, outPath, dur);
@@ -454,7 +479,8 @@ async function handleJob(chatId, userId, messageId, item, mode) {
     trackOp(userId);
     const left = getUsesLeft(userId);
     const note = left === Infinity ? '♾️ Безлимит' : `Осталось бесплатно: ${left}/${FREE_LIMIT}`;
-    await editText(chatId, messageId, `✅ Готово!\n${note}`);
+    const audioWarn = isCircle && !hasAudio ? '\n⚠️ В исходном видео не было звука.' : '';
+    await editText(chatId, messageId, `✅ Готово!${audioWarn}\n${note}`);
   } catch (err) {
     console.error('[Job error]', err.message);
     await editText(chatId, messageId, `❌ Ошибка обработки:\n${err.message.slice(0, 320)}`);

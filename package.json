@@ -1,0 +1,9 @@
+{
+  "name": "audio-circle-tg-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Telegram bot for Slowed+Reverb, Speed Up, Bass Boost, 8D audio, MP3 extraction, and Video Circles",
+  "scripts": {
+    "start": "node bot.mjs"
+  }
+}
